@@ -8,8 +8,9 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
+          python-version: '3.12'
           repository: SchulzCode/Y2Linux
           ref: 277c152bda529574227b1d9d11b2bee5befdff7d
           path: Y2Linux
