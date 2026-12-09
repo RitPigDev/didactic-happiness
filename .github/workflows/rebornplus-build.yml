@@ -299,10 +299,65 @@ jobs:
           df -h .
           test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 15728640 || { echo 'Insufficient free space: upstream requires about 15 GiB'; exit 1; }
           bwrap --unshare-user --unshare-net --ro-bind / / -- /bin/true
+      - name: Cache and verify all locked host inputs
+        working-directory: Y2Linux
+        run: |
+          set -o pipefail
+          python3 - <<'RP_PREFLIGHT' | tee ../dependency-preflight.log
+          import concurrent.futures as cf
+          import hashlib, json, pathlib, urllib.request
+          from urllib.parse import urlsplit
+          root = pathlib.Path('.cache')
+          items = {}
+          for lock, groups in [('inputs.lock.json', [('base_archives','downloads'),('apk_packages','apks')]), ('connectivity-host.lock.json',[('apk_packages','apks')])]:
+              data = json.loads((pathlib.Path('tools/build') / lock).read_text())
+              for group, folder in groups:
+                  for item in data[group]:
+                      target = root / folder / item['name']
+                      if target in items and items[target]['sha256'] != item['sha256']:
+                          raise RuntimeError(f'Conflicting lock entries: {target}')
+                      items[target] = item
+          
+          def fetch(pair):
+              target, item = pair
+              target.parent.mkdir(parents=True, exist_ok=True)
+              def valid(path):
+                  with path.open('rb') as f:
+                      return hashlib.file_digest(f, 'sha256').hexdigest() == item['sha256']
+              if target.exists():
+                  return item['name'], valid(target), 'cached (hash checked)'
+              url = item['url']
+              urls = [url]
+              p = urlsplit(url)
+              if p.hostname == 'dl-cdn.alpinelinux.org' and p.path.startswith('/alpine/'):
+                  urls += ['https://mirror.latigo.net'+p.path, 'https://mirrors.aliyun.com'+p.path]
+              errors = []
+              tmp = target.with_suffix(target.suffix+'.partial')
+              for candidate in urls:
+                  try:
+                      with urllib.request.urlopen(candidate, timeout=90) as src, tmp.open('wb') as dst:
+                          while chunk := src.read(1024*1024): dst.write(chunk)
+                      if not valid(tmp): raise ValueError('SHA-256 mismatch')
+                      tmp.replace(target)
+                      return item['name'], True, candidate
+                  except Exception as e:
+                      tmp.unlink(missing_ok=True)
+                      errors.append(f'{candidate}: {e}')
+              return item['name'], False, '; '.join(errors)
+          
+          failed = []
+          with cf.ThreadPoolExecutor(max_workers=6) as pool:
+              for future in cf.as_completed([pool.submit(fetch, pair) for pair in items.items()]):
+                  name, ok, detail = future.result()
+                  print(f'{"OK" if ok else "FAILED"} {name}: {detail}', flush=True)
+                  if not ok: failed.append(name)
+          print(f'{len(items)-len(failed)}/{len(items)} verified; missing or invalid: {failed}', flush=True)
+          if failed: raise SystemExit(1)
+          RP_PREFLIGHT
       - name: Prepare locked kernel and build environment
         working-directory: Y2Linux
         run: |
-          python3 tools/build/prepare.py
+          python3 tools/build/prepare.py --offline
           test -f .cache/sources/linux-6.18/Makefile
       - name: Compile experimental public-codec candidate
         working-directory: Y2Linux
@@ -315,6 +370,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: rebornplus-build-logs
-          path: Y2Linux/out/rebornplus-build/*.log
+          path: |
+            dependency-preflight.log
+            Y2Linux/out/rebornplus-build/*.log
           if-no-files-found: warn
           retention-days: 7
