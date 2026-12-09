@@ -1,0 +1,312 @@
+name: Reborn+ 0.1 build qualification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: SchulzCode/Y2Linux
+          ref: 277c152bda529574227b1d9d11b2bee5befdff7d
+          path: Y2Linux
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SchulzCode/Y2Reborn
+          ref: d6b519f1052ea2363c0189cf851e8b67b44c1dca
+          path: Y2Reborn
+          persist-credentials: false
+      - name: Prepare pinned sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/Y2Linux.patch <<'REBORNPLUS_PATCH_EOF'
+          --- a/kernel/platform/workload.c
+          +++ b/kernel/platform/workload.c
+          @@ -58,7 +58,7 @@
+           module_param(dormant_playback, bool, 0644);
+           static bool y2_lease_blocks_idle(const char *name)
+           {
+          -	if (!strcmp(name, "Idle")) return false;
+          +	if (!strcmp(name, "Idle") || !strcmp(name, "Saver")) return false;
+           	return !(READ_ONCE(dormant_playback) && !strcmp(name, "PlaybackNormal"));
+           }
+           static bool y2_playback_is_soft(const char *name)
+          @@ -72,6 +72,7 @@
+           	strscpy(hint->name, "Idle", sizeof(hint->name));
+           	hint->deadline = 0;
+           	freq_qos_update_request(&hint->minimum, 0);
+          +	freq_qos_update_request(&hint->maximum, FREQ_QOS_MAX_DEFAULT_VALUE);
+           	cpu_latency_qos_update_request(&hint->latency, PM_QOS_DEFAULT_VALUE);
+           }
+           
+          @@ -122,6 +123,7 @@
+           	char input[64], name[32], extra;
+           	unsigned ms, floor = 0;
+           	int latency = PM_QOS_DEFAULT_VALUE, ret;
+          +	int ceiling = FREQ_QOS_MAX_DEFAULT_VALUE;
+           	if (!bytes || bytes >= sizeof(input)) return -EINVAL;
+           	if (copy_from_user(input, buffer, bytes)) return -EFAULT;
+           	input[bytes] = 0;
+          @@ -129,6 +131,9 @@
+           		return -EINVAL;
+           	if (!strcmp(name, "Idle") || !strcmp(name, "PlaybackNormal")) {
+           		/* No unmeasured playback floor. schedutil follows actual demand. */
+          +	} else if (!strcmp(name, "Saver")) {
+          +		if (ms > 3000) return -EINVAL;
+          +		ceiling = 1040000; /* existing stock OPP, no voltage changes */
+           	} else if (!strcmp(name, "Interactive") || !strcmp(name, "ArtworkDecode")) {
+           		if (!strcmp(name, "Interactive") && ms > 500) return -EINVAL;
+           		floor = 747500; latency = 1000;
+          @@ -141,7 +146,7 @@
+           	} else return -EINVAL;
+           	/* Restore available cores before acknowledging a real workload lease.
+           	 * Never hold hint/QoS locks across the hotplug transition. */
+          -	if (strcmp(name, "Idle")) {
+          +	if (strcmp(name, "Idle") && strcmp(name, "Saver")) {
+           		/* A renewal of live dark playback is not a new workload: the cores it was granted are
+           		 * already settled, and restoring on every 1-s renewal would undo every park. The first
+           		 * write of a playback run, after any other lease, or with the screen lit restores. */
+          @@ -159,6 +164,8 @@
+           	}
+           	mutex_lock(&hint->lock);
+           	ret = freq_qos_update_request(&hint->minimum, floor);
+          +	if (ret >= 0)
+          +		ret = freq_qos_update_request(&hint->maximum, ceiling);
+           	if (ret >= 0) {
+           		y2_workload_idle_blocker(hint, y2_lease_blocks_idle(name));
+           		strscpy(hint->name, name, sizeof(hint->name));
+          @@ -194,6 +201,7 @@
+           	list_for_each_entry(hint, &leases, node) {
+           		mutex_lock(&hint->lock);
+           		found = hint->deadline && time_before(jiffies, hint->deadline) && strcmp(hint->name, "Idle") &&
+          +			strcmp(hint->name, "Saver") &&
+           			y2_playback_is_soft(hint->name) == soft;
+           		mutex_unlock(&hint->lock);
+           		if (found) break;
+          --- a/platform/crates/y2-platform/src/commands/suspend/admission.rs
+          +++ b/platform/crates/y2-platform/src/commands/suspend/admission.rs
+          @@ -273,7 +273,7 @@
+                       return Err(refused("workload_owner_unavailable"));
+                   };
+                   let remaining: u128 = found[2].parse().unwrap_or(u128::MAX);
+          -        if &found[1] != "Idle" && remaining > 0 {
+          +        if &found[1] != "Idle" && &found[1] != "Saver" && remaining > 0 {
+                       return Err(refused(&format!("workload_{}", &found[1])));
+                   }
+               }
+          --- a/platform/crates/y2-platform/src/commands/suspend/helper_tests.rs
+          +++ b/platform/crates/y2-platform/src/commands/suspend/helper_tests.rs
+          @@ -1334,6 +1334,16 @@
+                   "Maintenance remaining_ms=0 min_khz=0",
+               );
+               assert_eq!(operation_state(&p.root, true), Ok(()));
+          +    p.write(
+          +        "/sys/module/workload/parameters/leases",
+          +        "Saver remaining_ms=3000 min_khz=0",
+          +    );
+          +    assert_eq!(operation_state(&p.root, true), Ok(()));
+          +    p.write(
+          +        "/sys/module/workload/parameters/leases",
+          +        "Saver remaining_ms=3000 min_khz=0\nMaintenance remaining_ms=3000 min_khz=598000",
+          +    );
+          +    assert_eq!(operation_state(&p.root, true), refused("workload_Maintenance"));
+               let held = operation_locks(&p.root).unwrap();
+               assert!(matches!(
+                   Lease::take(&p.root, "Maintenance"),
+          REBORNPLUS_PATCH_EOF
+          git -C Y2Linux apply --check /tmp/Y2Linux.patch
+          git -C Y2Linux apply /tmp/Y2Linux.patch
+          git -C Y2Linux -c user.name=RebornPlus -c user.email=rebornplus@invalid commit -am 'Reborn+ 0.1 efficiency patch'
+          cat > /tmp/Y2Reborn.patch <<'REBORNPLUS_PATCH_EOF'
+          --- a/app/reborn/src/main.rs
+          +++ b/app/reborn/src/main.rs
+          @@ -299,6 +299,7 @@
+               /// The listener switched Bluetooth off (Settings, the Quick Menu, a button or rebornctl), until
+               /// they switch it on: headphones dropping then are no loss to wait for (#136).
+               bluetooth_off_by_user: bool,
+          +    saver_hints: reborn_platform::workload::Hints,
+               playback_hints: reborn_platform::workload::Hints,
+               interaction_hints: reborn_platform::workload::Hints,
+               model: AppModel,
+          --- a/app/reborn/src/main_loop.rs
+          +++ b/app/reborn/src/main_loop.rs
+          @@ -161,7 +161,7 @@
+               startup_phase(&log, process_started, "graphics_ready");
+               // The player animates (Beta 7.2); previews and tests draw still frames.
+               let mut ui = Ui::default();
+          -    ui.ui_motion = !model.battery_saver_active();
+          +    ui.ui_motion = true;
+               // The early splash keeps the display, showing real startup progress, until
+               // the first complete UI frame below is ready. That frame is the hand-off:
+               // it is presented under a full boot-screen cover that dissolves at once.
+          @@ -286,6 +286,7 @@
+                   jack_pending: None,
+                   lost_peer: None,
+                   bluetooth_off_by_user: false,
+          +        saver_hints: reborn_platform::workload::Hints::default(),
+                   playback_hints: reborn_platform::workload::Hints::default(),
+                   interaction_hints: reborn_platform::workload::Hints::default(),
+                   model,
+          @@ -2009,6 +2010,15 @@
+                       let xrun_heavy = self
+                           .xrun_guard
+                           .heavy(self.log.metric("audio_xruns"), Instant::now());
+          +            let playing = matches!(rt.model.playback, PlaybackState::Playing | PlaybackState::Buffering);
+          +            if rt.model.battery_saver_active() && !rt.sleep_prepared
+          +                && (!rt.model.screen_off || playing)
+          +                && !rt.model.library.scanning && !rt.crossfade_heavy() && !xrun_heavy
+          +            {
+          +                rt.saver_hints.publish(reborn_platform::workload::Class::Saver);
+          +            } else {
+          +                rt.saver_hints.clear();
+          +            }
+                       rt.playback_hints
+                           .publish(reborn_platform::workload::playback_class(
+                               matches!(
+          @@ -2235,7 +2245,8 @@
+                   // Screen off and no scan running: a long library's lists are made
+                   // now, one a pass, not when the screen is woken (Beta 8.39). Input
+                   // still comes between the pieces.
+          -        let idle = rt.model.screen_off && !rt.model.library.scanning && !rt.sleep_prepared;
+          +        let idle = rt.model.screen_off && !rt.model.library.scanning && !rt.sleep_prepared
+          +            && !matches!(rt.model.playback, PlaybackState::Playing | PlaybackState::Buffering);
+                   // The playlists are read then too, if nothing read them yet: the
+                   // prewarm's last piece matches them to the library.
+                   if idle
+          --- a/app/reborn/src/runtime/saver.rs
+          +++ b/app/reborn/src/runtime/saver.rs
+          @@ -1,24 +1,25 @@
+          -//! Battery Saver on the player (power plan 2026-11, phase 5): the panel's brightness and Reborn's
+          -//! motion follow `AppModel::battery_saver_active` whenever the battery or the choice changes.
+          +//! Battery Saver: panel brightness and a bounded CPU ceiling; motion stays enabled.
+           use crate::*;
+           
+           impl Runtime {
+               /// The saver was `was` before the battery reading or the choice changed: if it turned on or
+          -    /// off, set the panel and the motion to match (the listener's settings stay as they are).
+          +    /// off, set the panel to match (the listener's settings stay as they are).
+               pub(crate) fn follow_battery_saver(&mut self, was: bool) {
+                   let now = self.model.battery_saver_active();
+                   if now == was {
+                       return;
+                   }
+                   if !self.headless {
+          -            self.ui.ui_motion = !now;
+                       if self.model.platform.brightness_available {
+                           let _ = power::set_brightness(self.model.effective_brightness());
+                       }
+                   }
+          +        if !now {
+          +            self.saver_hints.clear();
+          +        }
+                   if now && self.model.settings.battery_saver == reborn_core::BatterySaver::Automatic {
+                       self.ui
+          -                .flash("Battery Saver is on: a dimmer screen and no animation.");
+          +                .flash("Battery Saver is on. Smooth scrolling stays enabled.");
+                   }
+                   self.dirty.mark_render();
+               }
+          --- a/app/reborn/src/runtime/sleep.rs
+          +++ b/app/reborn/src/runtime/sleep.rs
+          @@ -52,6 +52,7 @@
+                   {
+                       return Err("sleep_preparation_busy".into());
+                   }
+          +        self.saver_hints.clear();
+                   if !self.lyrics.quiesce() {
+                       return Err("sleep_preparation_busy".into());
+                   }
+          --- a/crates/reborn-core/src/saver.rs
+          +++ b/crates/reborn-core/src/saver.rs
+          @@ -1,5 +1,5 @@
+           //! Battery Saver (Y2Linux power plan 2026-11, phase 5; Android's Battery Saver): a dimmer screen
+          -//! that turns off sooner and no animation, on request or automatically on a low battery. The music
+          +//! that turns off sooner, with smooth animation retained, on request or automatically on a low battery. The music
+           //! itself never changes. Settings → Display → Battery Saver.
+           use crate::{platform::ChargingState, AppModel, BRIGHTNESS_MIN};
+           use serde::{Deserialize, Serialize};
+          --- a/crates/reborn-platform/src/workload.rs
+          +++ b/crates/reborn-platform/src/workload.rs
+          @@ -9,6 +9,7 @@
+           #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+           pub enum Class {
+               Idle,
+          +    Saver,
+               PlaybackNormal,
+               PlaybackHeavy,
+               Interactive,
+          @@ -21,6 +22,7 @@
+               fn name(self) -> &'static str {
+                   match self {
+                       Self::Idle => "Idle",
+          +            Self::Saver => "Saver",
+                       Self::PlaybackNormal => "PlaybackNormal",
+                       Self::PlaybackHeavy => "PlaybackHeavy",
+                       Self::Interactive => "Interactive",
+          @@ -186,6 +188,7 @@
+                   }
+                   for (class, expected) in [
+                       (Class::Idle, "Idle 3000\n"),
+          +            (Class::Saver, "Saver 3000\n"),
+                       (Class::PlaybackNormal, "PlaybackNormal 3000\n"),
+                       (Class::PlaybackHeavy, "PlaybackHeavy 3000\n"),
+                       (Class::Interactive, "Interactive 250\n"),
+          --- a/crates/reborn-ui/src/pages.rs
+          +++ b/crates/reborn-ui/src/pages.rs
+          @@ -678,7 +678,7 @@
+                           "Turns on by itself at 15 % on the battery: a dimmer screen, off after 15 s."
+                       }
+                       reborn_core::BatterySaver::On => {
+          -                "A dimmer screen, off after 15 s, and no animation. The music is unchanged."
+          +                "A dimmer screen, off after 15 s, and reduced CPU speed. Animations stay on."
+                       }
+                   }
+                   .into(),
+          --- a/crates/reborn-ui/src/settings_help.rs
+          +++ b/crates/reborn-ui/src/settings_help.rs
+          @@ -202,9 +202,9 @@
+               // ------------------------------------------------------------------ Battery
+               help(
+                   "battery_saver",
+          -        "Dims the screen, turns it off sooner and stops animations. Music isn't affected.",
+          +        "Dims the screen, turns it off sooner and limits CPU speed. Animations stay on.",
+                   "Battery Saver caps the brightness at 30 %, turns the screen off after 15 seconds and \
+          -         stops the animations. Your own brightness and screen settings come back when it ends. \
+          +         keeps animations enabled. Your own brightness and screen settings come back when it ends. \
+                    At 15 % turns it on by itself when the battery runs low.",
+               ),
+               // ------------------------------------------------------------------ Buttons & Wheel
+          REBORNPLUS_PATCH_EOF
+          git -C Y2Reborn apply --check /tmp/Y2Reborn.patch
+          git -C Y2Reborn apply /tmp/Y2Reborn.patch
+          git -C Y2Reborn -c user.name=RebornPlus -c user.email=rebornplus@invalid commit -am 'Reborn+ 0.1 efficiency patch'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils patch perl rsync cpio unzip bzip2 gzip tar file bc wget diffutils findutils gawk git bubblewrap e2fsprogs util-linux android-sdk-libsparse-utils python3 libncurses-dev libssl-dev flex bison pkg-config python3-pil zstd xz-utils
+          rustup toolchain install 1.99.0 --profile minimal --target armv7-unknown-linux-gnueabihf -c rustfmt -c clippy
+      - name: Check runner prerequisites
+        run: |
+          python3 -c 'import sys; assert sys.version_info >= (3,12)'
+          df -h .
+          test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 15728640 || { echo 'Insufficient free space: upstream requires about 15 GiB'; exit 1; }
+          bwrap --unshare-user --unshare-net --ro-bind / / -- /bin/true
+      - name: Compile experimental public-codec candidate
+        working-directory: Y2Linux
+        run: python3 tools/production/build.py --output out/rebornplus-build --public
+      - name: Run production tests
+        working-directory: Y2Linux
+        run: python3 tools/build/run.py --output out/rebornplus-build -- sh /project/tools/production/tests.sh
+      - name: Upload diagnostic logs only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rebornplus-build-logs
+          path: Y2Linux/out/rebornplus-build/*.log
+          if-no-files-found: warn
+          retention-days: 7
