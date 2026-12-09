@@ -121,6 +121,45 @@ jobs:
                let held = operation_locks(&p.root).unwrap();
                assert!(matches!(
                    Lease::take(&p.root, "Maintenance"),
+          --- a/tests/test_workload_qos.py
+          +++ b/tests/test_workload_qos.py
+          @@ -22,10 +22,11 @@
+           #define READ_ONCE(x) (x)
+           #define time_before(a,b) ((long)((a)-(b))<0)
+           #define PM_QOS_DEFAULT_VALUE -1
+          +#define FREQ_QOS_MAX_DEFAULT_VALUE 2147483647
+           struct freq_qos_request{int value;};
+           struct pm_qos_request{int value;};
+           struct delayed_work{unsigned delay;};
+          -struct y2_workload{char name[32];unsigned long deadline;struct freq_qos_request minimum;struct pm_qos_request latency;struct delayed_work expiry;int lock;bool idle_blocking;};
+          +struct y2_workload{char name[32];unsigned long deadline;struct freq_qos_request minimum,maximum;struct pm_qos_request latency;struct delayed_work expiry;int lock;bool idle_blocking;};
+           static int idle_blocking_leases;
+           #define atomic_inc(p) (++*(p))
+           #define atomic_dec(p) (--*(p))
+          @@ -67,6 +68,23 @@
+            fail=1;assert(y2_workload_write(&file,"Idle 100",8,0)==-EIO && hint.minimum.value==598000);
+            assert(!hint.lock && idle_blocking_leases==1);
+            y2_workload_idle(&hint);assert(idle_blocking_leases==0 && !hint.idle_blocking);
+          +}
+          +''')
+          +
+          +    def test_saver_cap_and_release(self):
+          +        run_c(LEASE_FAKES + LEASE_FUNCTIONS + r'''
+          +#define WRITE(text) assert(y2_workload_write(&file,text,strlen(text),0)==(ssize_t)strlen(text))
+          +int main(void){
+          + struct y2_workload hint={0};struct file file={&hint};
+          + y2_workload_idle(&hint);
+          + assert(hint.maximum.value==FREQ_QOS_MAX_DEFAULT_VALUE);
+          + WRITE("Saver 3000");
+          + assert(hint.maximum.value==1040000 && !hint.minimum.value && !hint.idle_blocking && !restores);
+          + assert(y2_workload_write(&file,"Saver 3001",10,0)==-EINVAL);
+          + fail=1;assert(y2_workload_write(&file,"Idle 100",8,0)==-EIO && hint.maximum.value==1040000);
+          + fail=0;WRITE("Idle 100");assert(hint.maximum.value==FREQ_QOS_MAX_DEFAULT_VALUE);
+          + WRITE("Saver 3000");y2_workload_idle(&hint);assert(hint.maximum.value==FREQ_QOS_MAX_DEFAULT_VALUE);
+          + WRITE("Saver 3000");WRITE("Interactive 250");assert(hint.maximum.value==FREQ_QOS_MAX_DEFAULT_VALUE && hint.minimum.value==747500);
+           }
+           ''')
+           
           REBORNPLUS_PATCH_EOF
           git -C Y2Linux apply --check /tmp/Y2Linux.patch
           git -C Y2Linux apply /tmp/Y2Linux.patch
@@ -299,6 +338,19 @@ jobs:
           df -h .
           test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 15728640 || { echo 'Insufficient free space: upstream requires about 15 GiB'; exit 1; }
           bwrap --unshare-user --unshare-net --ro-bind / / -- /bin/true
+      - name: Restore pinned dependency download cache
+        id: locked-downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            Y2Linux/.cache/downloads
+            Y2Linux/.cache/apks
+          key: rebornplus-host-inputs-v1-${{ runner.os }}-${{ hashFiles('Y2Linux/tools/build/inputs.lock.json', 'Y2Linux/tools/build/connectivity-host.lock.json') }}
+      - name: Run workload regression tests before expensive build
+        working-directory: Y2Linux
+        run: |
+          set -o pipefail
+          PYTHONPATH=tests python3 -m unittest tests.test_workload_qos -v 2>&1 | tee ../workload-preflight.log
       - name: Cache and verify all locked host inputs
         working-directory: Y2Linux
         run: |
@@ -354,6 +406,20 @@ jobs:
           print(f'{len(items)-len(failed)}/{len(items)} verified; missing or invalid: {failed}', flush=True)
           if failed: raise SystemExit(1)
           RP_PREFLIGHT
+      - name: Save verified dependency downloads
+        if: steps.locked-downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            Y2Linux/.cache/downloads
+            Y2Linux/.cache/apks
+          key: ${{ steps.locked-downloads.outputs.cache-primary-key }}
+      - name: Restore Buildroot source downloads
+        id: buildroot-downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: Y2Linux/.cache/buildroot-dl
+          key: rebornplus-buildroot-downloads-v1-${{ runner.os }}-${{ hashFiles('Y2Linux/buildroot/inputs.lock.json', 'Y2Linux/tools/production/codec-sources.json') }}
       - name: Prepare locked kernel and build environment
         working-directory: Y2Linux
         run: |
@@ -362,6 +428,18 @@ jobs:
       - name: Compile experimental public-codec candidate
         working-directory: Y2Linux
         run: python3 tools/production/build.py --output out/rebornplus-build --public
+      - name: Save Buildroot source downloads
+        if: steps.buildroot-downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Y2Linux/.cache/buildroot-dl
+          key: ${{ steps.buildroot-downloads.outputs.cache-primary-key }}
+      - name: Save candidate build metadata
+        if: always()
+        run: |
+          if [ -d Y2Linux/out/rebornplus-build ]; then
+            find Y2Linux/out/rebornplus-build -maxdepth 1 -type f -printf '%f %s bytes\n' | sort > candidate-inventory.log
+          fi
       - name: Run production tests
         working-directory: Y2Linux
         run: python3 tools/build/run.py --output out/rebornplus-build -- sh /project/tools/production/tests.sh
@@ -372,6 +450,8 @@ jobs:
           name: rebornplus-build-logs
           path: |
             dependency-preflight.log
+            workload-preflight.log
+            candidate-inventory.log
             Y2Linux/out/rebornplus-build/*.log
           if-no-files-found: warn
           retention-days: 7
