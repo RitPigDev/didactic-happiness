@@ -299,6 +299,11 @@ jobs:
           df -h .
           test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 15728640 || { echo 'Insufficient free space: upstream requires about 15 GiB'; exit 1; }
           bwrap --unshare-user --unshare-net --ro-bind / / -- /bin/true
+      - name: Prepare locked kernel and build environment
+        working-directory: Y2Linux
+        run: |
+          python3 tools/build/prepare.py
+          test -f .cache/sources/linux-6.18/Makefile
       - name: Compile experimental public-codec candidate
         working-directory: Y2Linux
         run: python3 tools/production/build.py --output out/rebornplus-build --public
